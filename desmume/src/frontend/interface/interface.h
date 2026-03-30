@@ -218,6 +218,17 @@ EXPORTED void desmume_movie_record_from_date(const char *save_file_name, const c
 EXPORTED void desmume_movie_replay();
 EXPORTED void desmume_movie_stop();
 
+// ── Audio capture ──
+// Switch to the capture sound core and start accumulating PCM samples.
+EXPORTED void desmume_audio_enable_capture();
+// Switch back to the SDL sound core and stop capturing.
+EXPORTED void desmume_audio_disable_capture();
+// Return number of stereo sample frames available to read.
+EXPORTED unsigned int desmume_audio_samples_available();
+// Read up to max_frames stereo sample frames (s16 L,R pairs) into output.
+// Returns number of frames actually read. Drains the capture buffer.
+EXPORTED unsigned int desmume_audio_read(signed short *output, unsigned int max_frames);
+
 };
 
 // TODO: Below is mostly just from lua-engine.h, might think about how to get rid of the code duplication.

@@ -37,16 +37,74 @@
 #include <codecvt>
 #include <string>
 
+extern void SPU_CloneUser();
 #define SCREENS_PIXEL_SIZE 98304
 volatile bool execute = false;
+static bool capture_active = false;
 TieredRegion hooked_regions [HOOK_COUNT];
 std::map<unsigned int, memory_cb_fnc> hooks[HOOK_COUNT];
 
+// ── Audio capture sound core ──
+// Ring buffer: ~4 seconds of stereo s16 at 44100 Hz
+#define SNDCORE_CAPTURE 3
+#define CAPTURE_BUF_FRAMES (44100 * 4)
+#define CAPTURE_BUF_SIZE   (CAPTURE_BUF_FRAMES * 2)  // L+R per frame
+static s16  capture_buf[CAPTURE_BUF_SIZE];
+static u32  capture_wpos = 0;
+static u32  capture_rpos = 0;
+
+static int SNDCaptureInit(int buffersize) {
+    capture_wpos = 0;
+    capture_rpos = 0;
+    return 0;
+}
+static void SNDCaptureDeInit() {}
+
+static void SNDCaptureUpdateAudio(s16 *buffer, u32 num_samples) {
+    // num_samples = number of stereo frames; buffer has num_samples*2 s16 values
+    for (u32 i = 0; i < num_samples * 2; i++) {
+        capture_buf[capture_wpos] = buffer[i];
+        capture_wpos = (capture_wpos + 1) % CAPTURE_BUF_SIZE;
+        // If we've caught up to the read position, advance it (drop oldest)
+        if (capture_wpos == capture_rpos)
+            capture_rpos = (capture_rpos + 1) % CAPTURE_BUF_SIZE;
+    }
+}
+
+static u32 SNDCaptureGetAudioSpace() {
+    // Return available space in stereo frames, capped per-frame to prevent
+    // the SPU from over-generating (same cap as SNDDummy: ~735+5 per frame).
+    u32 used;
+    if (capture_wpos >= capture_rpos)
+        used = capture_wpos - capture_rpos;
+    else
+        used = CAPTURE_BUF_SIZE - capture_rpos + capture_wpos;
+    u32 free_frames = (CAPTURE_BUF_SIZE - 1 - used) / 2;
+    u32 cap = DESMUME_SAMPLE_RATE / 60 + 5;
+    return (free_frames < cap) ? free_frames : cap;
+}
+
+static void SNDCaptureMuteAudio() {}
+static void SNDCaptureUnMuteAudio() {}
+static void SNDCaptureSetVolume(int volume) {}
+
+SoundInterface_struct SNDCapture = {
+    SNDCORE_CAPTURE,
+    "Capture Sound Interface",
+    SNDCaptureInit,
+    SNDCaptureDeInit,
+    SNDCaptureUpdateAudio,
+    SNDCaptureGetAudioSpace,
+    SNDCaptureMuteAudio,
+    SNDCaptureUnMuteAudio,
+    SNDCaptureSetVolume
+};
 
 SoundInterface_struct *SNDCoreList[] = {
         &SNDDummy,
         &SNDDummy,
         &SNDSDL,
+        &SNDCapture,
         NULL
 };
 
@@ -155,6 +213,10 @@ EXPORTED void desmume_cycle(BOOL with_joystick)
     NDS_endProcessingInput();
 
     NDS_exec<false>();
+    // When audio capture is active, sync SPU_user from SPU_core each frame
+    // so it has current channel state for accurate audio mixing.
+    if (capture_active)
+        SPU_CloneUser();
     SPU_Emulate_user();
 }
 
@@ -687,4 +749,49 @@ EXPORTED void desmume_movie_replay()
 EXPORTED void desmume_movie_stop()
 {
     FCEUI_StopMovie();
+}
+
+// ── Audio capture exported functions ──
+
+EXPORTED void desmume_audio_enable_capture()
+{
+    capture_wpos = 0;
+    capture_rpos = 0;
+    SPU_ChangeSoundCore(SNDCORE_CAPTURE, 735 * 4);
+    // DualSynchAsynch mode: SPU_user does the mixing in SPU_Emulate_user().
+    // We call SPU_CloneUser() each frame in desmume_cycle() to keep SPU_user
+    // in sync with SPU_core's channel state (normally it's only cloned once).
+    SPU_SetSynchMode(0, 0);
+    SPU_SetVolume(100);
+    capture_active = true;
+}
+
+EXPORTED void desmume_audio_disable_capture()
+{
+    capture_active = false;
+    SPU_ChangeSoundCore(SNDCORE_SDL, 735 * 4);
+    SPU_SetSynchMode(0, 0);
+    SPU_SetVolume(100);
+    SNDSDLSetAudioVolume(100);
+}
+
+EXPORTED unsigned int desmume_audio_samples_available()
+{
+    u32 used;
+    if (capture_wpos >= capture_rpos)
+        used = capture_wpos - capture_rpos;
+    else
+        used = CAPTURE_BUF_SIZE - capture_rpos + capture_wpos;
+    return used / 2;  // stereo frames
+}
+
+EXPORTED unsigned int desmume_audio_read(s16 *output, unsigned int max_frames)
+{
+    u32 avail_frames = desmume_audio_samples_available();
+    u32 to_read = (max_frames < avail_frames) ? max_frames : avail_frames;
+    for (u32 i = 0; i < to_read * 2; i++) {
+        output[i] = capture_buf[capture_rpos];
+        capture_rpos = (capture_rpos + 1) % CAPTURE_BUF_SIZE;
+    }
+    return to_read;
 }
